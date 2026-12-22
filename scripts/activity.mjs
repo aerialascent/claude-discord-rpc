@@ -10,7 +10,19 @@ export function readActivity({ transcript, pid }) {
   const claudeDir = path.resolve(transcript, '../../..'); // <claudeDir>/projects/<project>/<session>.jsonl
   const { status, statusUpdatedAt, startedAt = 0 } = readJson(path.join(claudeDir, 'sessions', `${pid}.json`)) ?? {};
   const statusMs = statusUpdatedAt && Math.max(0, Date.now() - statusUpdatedAt); // Time since it changed.
-  return { status, statusMs, subagents: runningSubagents(transcript, startedAt) };
+  const subagents = runningSubagents(transcript, startedAt);
+  return { status, statusMs, subagents, working: subagents > 0 || (status !== undefined && status !== 'idle') };
+}
+
+// Sums up all sessions: how many are working, on how many subagents, and how long since one last was.
+export function combine(sessions) {
+  const working = sessions.filter((session) => session.working);
+  const times = sessions.map((session) => session.statusMs).filter((ms) => ms !== undefined);
+  return {
+    threads: working.length,
+    subagents: working.reduce((sum, session) => sum + session.subagents, 0),
+    statusMs: times.length ? Math.min(...times) : undefined,
+  };
 }
 
 function runningSubagents(transcript, startedAt) {

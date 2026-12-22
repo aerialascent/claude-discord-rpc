@@ -33,8 +33,10 @@ export function durationText(ms) {
   return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
 }
 
-export function stateText({ status, statusMs, subagents, turnTokens }) {
-  if (subagents) return `Working・${subagents} subagent${subagents === 1 ? '' : 's'}`;
+export function stateText({ status, statusMs, threads = 1, subagents, turnTokens }) {
+  const agents = subagents ? `${subagents} subagent${subagents === 1 ? '' : 's'}` : '';
+  if (threads > 1) return `Working・${threads} threads${agents && ` (${agents})`}`;
+  if (agents) return `Working・${agents}`;
   if (!status) return '';
   if (status === 'idle') return statusMs === undefined ? 'Idle' : `Idle・${durationText(statusMs)}`;
   return `Working・${tokenText(turnTokens)}`; // 0 until Claude Code records the turn's first finished step.

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { readActivity } from '../scripts/activity.mjs';
+import { combine, readActivity } from '../scripts/activity.mjs';
 import { SessionUsage, modelName, presenceText, stateText, tokenText } from '../scripts/usage.mjs';
 
 const HOOK = path.join(import.meta.dirname, '../scripts/hook.sh');
@@ -56,7 +56,7 @@ async function until(check, what) {
 
 // Speaks the server side of Discord's local RPC protocol and records what it is sent.
 function fakeDiscord(dir) {
-  const seen = { handshakes: [], activities: [], closed: 0 };
+  const seen = { handshakes: [], activities: [], times: [], closed: 0 };
   const sockets = new Set();
   const server = net.createServer((socket) => {
     sockets.add(socket);
@@ -78,7 +78,10 @@ function fakeDiscord(dir) {
           head.writeInt32LE(body.length, 4);
           socket.write(head); // Split on purpose: frames can arrive in pieces.
           setTimeout(() => socket.write(body), 10);
-        } else seen.activities.push(payload.args.activity);
+        } else {
+          seen.activities.push(payload.args.activity);
+          seen.times.push(Date.now());
+        }
       }
     });
   });
@@ -123,19 +126,31 @@ test('describes what Claude is doing', () => {
   assert.equal(stateText({ status: 'idle', statusMs: 60_000, subagents: 0 }), 'Idle・1m 0s');
   assert.equal(stateText({ status: 'idle', statusMs: 4_882_000, subagents: 0 }), 'Idle・1h 21m');
   assert.equal(stateText({ status: undefined, subagents: 0, turnTokens: 3210 }), '');
+  assert.equal(stateText({ status: 'busy', threads: 2, subagents: 0, turnTokens: 3210 }), 'Working・2 threads');
+  assert.equal(stateText({ status: 'busy', threads: 2, subagents: 1, turnTokens: 3210 }), 'Working・2 threads (1 subagent)');
+  assert.equal(stateText({ status: 'busy', threads: 3, subagents: 4, turnTokens: 3210 }), 'Working・3 threads (4 subagents)');
+});
+
+test('sums up what several sessions are doing', () => {
+  const busy = { working: true, subagents: 2, statusMs: 9000 };
+  const idle = { working: false, subagents: 0, statusMs: 4000 };
+  const unknown = { working: false, subagents: 0, statusMs: undefined };
+  assert.deepEqual(combine([busy, busy, idle]), { threads: 2, subagents: 4, statusMs: 4000 });
+  assert.deepEqual(combine([idle, { ...idle, statusMs: 7000 }, unknown]), { threads: 0, subagents: 0, statusMs: 4000 });
+  assert.deepEqual(combine([unknown]), { threads: 0, subagents: 0, statusMs: undefined });
 });
 
 test('ignores subagents that are finished or left over from an earlier process', () => {
   const dir = tempDir();
   const session = { transcript: transcriptOf(dir, 's'), pid: 1 };
-  assert.deepEqual(readActivity(session), { status: undefined, statusMs: undefined, subagents: 0 });
+  assert.deepEqual(readActivity(session), { status: undefined, statusMs: undefined, subagents: 0, working: false });
   setStatus(dir, 1, 'busy');
   setSubagent(dir, 's', 'running', false);
   setSubagent(dir, 's', 'done', true);
   const old = new Date(Date.now() - 120_000);
   fs.utimesSync(setSubagent(dir, 's', 'leftover', false), old, old);
-  const { status, statusMs, subagents } = readActivity(session);
-  assert.deepEqual({ status, subagents }, { status: 'busy', subagents: 1 });
+  const { statusMs, ...activity } = readActivity(session);
+  assert.deepEqual(activity, { status: 'busy', subagents: 1, working: true });
   assert.ok(statusMs >= 58_000 && statusMs < 60_000);
 });
 
@@ -202,8 +217,20 @@ test('follows sessions from first prompt to exit', async () => {
     fs.writeFileSync(transcriptOf(dir, 'two'), line('z', 0, { effort: 'low' }));
     hook(dir, 'UserPromptSubmit', 'two', claude.pid);
     await until(() => last() === 'Opus 5.6 Low・1K tokens', 'the session prompted last');
+    setStatus(dir, process.pid, 'busy');
+    await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'the working session, though the other was prompted later');
+    setStatus(dir, claude.pid, 'busy');
+    await until(() => state() === 'Working・2 threads', 'the number of working sessions');
+    setSubagent(dir, 'one', 'z', false);
+    await until(() => state() === 'Working・2 threads (1 subagent)', 'their subagents');
+    assert.equal(last(), 'Opus 5.6 Low・1K tokens', 'the details of the one prompted last');
+    setSubagent(dir, 'one', 'z', true);
     claude.kill();
     await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'the first session once the second dies');
+    assert.equal(state(), 'Working・1K tokens');
+
+    const gaps = discord.seen.times.slice(1).map((time, i) => time - discord.seen.times[i]);
+    assert.ok(Math.min(...gaps) >= 75, `updates are spaced out, but one came after ${Math.min(...gaps)} ms`);
 
     discord.stop();
     discord = fakeDiscord(dir);

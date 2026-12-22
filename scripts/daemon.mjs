@@ -2,12 +2,14 @@
 // this process exits, which it does once no session is in use. The next prompt starts it again.
 import fs from 'node:fs';
 import path from 'node:path';
-import { readActivity } from './activity.mjs';
+import { combine, readActivity } from './activity.mjs';
 import { Discord } from './discord.mjs';
 import { dropLock, lockIsFresh, ownsLock, readSessions, takeLock } from './state.mjs';
 import { SessionUsage, presenceText, stateText } from './usage.mjs';
 
-const TICK_MS = Number(process.env.DISCORD_PRESENCE_TICK_MS) || 5000; // Discord allows 5 updates per 20 s.
+const TICK_MS = Number(process.env.DISCORD_PRESENCE_TICK_MS) || 2000;
+// Discord allows 5 updates per 20 s, so send on every second tick at most.
+const SEND_GAP_MS = 1.5 * TICK_MS;
 const RETRY_MS = 3 * TICK_MS;
 const IDLE_MS = 30 * 60_000;
 const NAME = 'Claude Code'; // Shown after "Playing", in place of the Discord application's own name.
@@ -21,6 +23,7 @@ const log = (message) =>
 let discord;
 let usage;
 let shown;
+let sentAt = 0;
 let lastError;
 let retryAt = 0;
 
@@ -41,15 +44,17 @@ function lastActive(session) {
   return Math.max(written, session.startedAt, session.promptedAt);
 }
 
-// The session you prompted last. Going by prompts keeps the presence from flipping between
-// sessions that are working at the same time.
-function currentSession() {
+// Sessions in use, starting with the one to show: working ones first, then whichever you prompted
+// last. Going by prompts keeps the presence from flipping between sessions that work side by side.
+function liveSessions() {
   const live = readSessions(dataDir).filter((session) => {
     if (isRunning(session.pid)) return Date.now() - lastActive(session) < IDLE_MS;
     fs.rmSync(session.file, { force: true });
     return false;
   });
-  return live.sort((a, b) => b.promptedAt - a.promptedAt || b.startedAt - a.startedAt)[0];
+  return live
+    .map((session) => ({ ...session, ...readActivity(session) }))
+    .sort((a, b) => b.working - a.working || b.promptedAt - a.promptedAt || b.startedAt - a.startedAt);
 }
 
 function report(error) {
@@ -60,7 +65,8 @@ function report(error) {
 async function tick() {
   if (!ownsLock(dataDir)) return false;
   takeLock(dataDir);
-  const session = currentSession();
+  const sessions = liveSessions();
+  const [session] = sessions;
   if (!session) return false;
 
   if (discord && (!discord.open || discord.clientId !== session.clientId)) {
@@ -83,8 +89,8 @@ async function tick() {
   if (usage?.transcript !== session.transcript) usage = new SessionUsage(session.transcript);
   const current = usage.read(session.tokenCount, session.promptedAt);
   const details = presenceText({ ...current, model: current.model ?? session.model });
-  const state = stateText({ ...readActivity(session), turnTokens: current.turnTokens });
-  if (`${details}\n${state}` !== shown) {
+  const state = stateText({ ...session, ...combine(sessions), turnTokens: current.turnTokens });
+  if (`${details}\n${state}` !== shown && Date.now() - sentAt >= SEND_GAP_MS) {
     discord.setActivity({
       name: NAME,
       type: 0,
@@ -93,6 +99,7 @@ async function tick() {
       ...(state && { state }),
     });
     shown = `${details}\n${state}`;
+    sentAt = Date.now();
   }
   return true;
 }
