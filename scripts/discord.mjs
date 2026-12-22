@@ -70,7 +70,7 @@ export class Discord {
 
       if (op === OP.PING) this.send(OP.PONG, payload);
       else if (op === OP.CLOSE) {
-        this.end(Object.assign(new Error(`Discord refused: ${payload.message}`), { fromDiscord: true }));
+        this.end(Object.assign(new Error(`Discord closed the connection: ${payload.message}`), { fromDiscord: true }));
       } else if (payload.evt === 'READY') {
         this.socket.setTimeout(0);
         this.markReady();
@@ -82,6 +82,7 @@ export class Discord {
 
   end(error) {
     this.open = false;
+    this.error ??= error;
     this.fail(error);
     this.socket.destroy();
   }

@@ -86,7 +86,14 @@ function fakeDiscord(dir) {
     });
   });
   server.listen(path.join(dir, 'discord-ipc-0'));
-  return { seen, stop: () => { sockets.forEach((s) => s.destroy()); server.close(); } };
+  const drop = () => { // What Discord does when it loses its internet connection.
+    const body = Buffer.from(JSON.stringify({ code: 1000, message: 'User logout' }));
+    const head = Buffer.alloc(8);
+    head.writeInt32LE(2, 0);
+    head.writeInt32LE(body.length, 4);
+    sockets.forEach((s) => s.end(Buffer.concat([head, body])));
+  };
+  return { seen, drop, stop: () => { sockets.forEach((s) => s.destroy()); server.close(); } };
 }
 
 function hook(dir, event, session, pid, extra = {}, env = {}) {
@@ -213,6 +220,18 @@ test('follows sessions from first prompt to exit', async () => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(discord.seen.activities.length, count, 'an unchanged activity is not sent again');
     assert.equal(discord.seen.handshakes.length, 1, 'only one process connects');
+
+    const file = path.join(dir, 'data', 'sessions', 'one.json');
+    const hoursAgo = Date.now() - 3 * 60 * 60_000;
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), startedAt: hoursAgo, promptedAt: hoursAgo }));
+    fs.utimesSync(transcriptOf(dir, 'one'), new Date(hoursAgo), new Date(hoursAgo));
+    const { start } = discord.seen.activities[0].timestamps;
+    discord.drop();
+    await until(() => discord.seen.handshakes.length === 2, 'a new connection');
+    await until(() => discord.seen.activities.length > count, 'the activity after a dropped connection');
+    assert.match(state(), /^Idle・/, 'an open session stays visible however long it is idle');
+    assert.ok(discord.seen.activities.every((activity) => activity.timestamps.start === start), 'the timer keeps its start');
+    assert.match(fs.readFileSync(path.join(dir, 'data', 'daemon.log'), 'utf8'), /closed the connection: User logout/);
 
     fs.writeFileSync(transcriptOf(dir, 'two'), line('z', 0, { effort: 'low' }));
     hook(dir, 'UserPromptSubmit', 'two', claude.pid);

@@ -16,8 +16,8 @@ The second line is the model, effort level and tokens used this session. The thi
 | `Idle・10m 58s` | How long since any session was working. |
 
 With several sessions open, the second line describes the one you prompted last, leaving out idle ones
-while another is working. The status updates every few seconds. It disappears when your sessions end,
-or after 30 minutes without activity.
+while another is working. The status updates every few seconds and stays, as `Idle`, for as long as a
+session is open. It disappears when they all end, or after a day without activity.
 
 ## Install
 
@@ -58,6 +58,8 @@ get these numbers, and makes no network requests itself.
 - Turn on activity sharing in Discord, under **Settings > Activity Privacy**.
 - Read `daemon.log` in the plugin's folder under `~/.claude/plugins/data/`. "Invalid Client ID" means
   the application ID is wrong.
+- If the status comes and goes, check your internet connection. Discord drops every app's status when it
+  goes offline, and the plugin puts it back a few seconds after Discord returns.
 
 ## Development
 

@@ -10,8 +10,7 @@ import { SessionUsage, presenceText, stateText } from './usage.mjs';
 const TICK_MS = Number(process.env.DISCORD_PRESENCE_TICK_MS) || 2000;
 // Discord allows 5 updates per 20 s, so send on every second tick at most.
 const SEND_GAP_MS = 1.5 * TICK_MS;
-const RETRY_MS = 3 * TICK_MS;
-const IDLE_MS = 30 * 60_000;
+const UNUSED_MS = 24 * 60 * 60_000; // Also drops a crashed session whose process ID was reused.
 const NAME = 'Claude Code'; // Shown after "Playing", in place of the Discord application's own name.
 // assets/icon.png. Discord fetches it by link, so nothing has to be uploaded.
 const ICON = 'https://raw.githubusercontent.com/aerialascent/claude-discord-rpc/main/assets/icon.png';
@@ -25,7 +24,7 @@ let usage;
 let shown;
 let sentAt = 0;
 let lastError;
-let retryAt = 0;
+let start;
 
 function isRunning(pid) {
   try {
@@ -48,7 +47,7 @@ function lastActive(session) {
 // last. Going by prompts keeps the presence from flipping between sessions that work side by side.
 function liveSessions() {
   const live = readSessions(dataDir).filter((session) => {
-    if (isRunning(session.pid)) return Date.now() - lastActive(session) < IDLE_MS;
+    if (isRunning(session.pid)) return Date.now() - lastActive(session) < UNUSED_MS;
     fs.rmSync(session.file, { force: true });
     return false;
   });
@@ -69,24 +68,26 @@ async function tick() {
   const [session] = sessions;
   if (!session) return false;
 
-  if (discord && (!discord.open || discord.clientId !== session.clientId)) {
-    discord.end(new Error('Reconnecting'));
+  if (discord && discord.clientId !== session.clientId) discord.end(new Error('The application ID changed'));
+  if (discord && !discord.open) {
+    log(discord.error.message); // Discord does this whenever it loses its own internet connection.
     discord = undefined;
   }
-  if (!discord && Date.now() >= retryAt) {
+  if (!discord) {
     try {
       discord = await Discord.connect(session.clientId, report);
       shown = undefined;
       lastError = undefined;
       log('Connected to Discord');
     } catch (error) {
-      retryAt = Date.now() + RETRY_MS;
       report(error);
     }
   }
   if (!discord) return true;
 
   if (usage?.transcript !== session.transcript) usage = new SessionUsage(session.transcript);
+  // One start time throughout, or Discord's timer would restart with every reconnection.
+  start ??= Math.min(...sessions.map((each) => each.startedAt));
   const current = usage.read(session.tokenCount, session.promptedAt);
   const details = presenceText({ ...current, model: current.model ?? session.model });
   const state = stateText({ ...session, ...combine(sessions), turnTokens: current.turnTokens });
@@ -94,6 +95,7 @@ async function tick() {
     discord.setActivity({
       name: NAME,
       type: 0,
+      timestamps: { start },
       assets: { large_image: ICON, large_text: NAME },
       ...(details && { details }),
       ...(state && { state }),
