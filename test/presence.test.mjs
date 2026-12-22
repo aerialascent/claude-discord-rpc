@@ -124,7 +124,9 @@ test('formats model, effort and tokens', () => {
 
 test('describes what Claude is doing', () => {
   assert.equal(stateText({ status: 'busy', subagents: 0, turnTokens: 3210 }), 'Working・3.2K tokens');
-  assert.equal(stateText({ status: 'busy', subagents: 0, turnTokens: 0 }), 'Working・0 tokens');
+  assert.equal(stateText({ status: 'busy', subagents: 0, turnTokens: 3210, turnMs: 44_000 }), 'Working・3.2K tokens');
+  assert.equal(stateText({ status: 'busy', subagents: 0, turnTokens: 0, turnMs: 44_000 }), 'Working・44s');
+  assert.equal(stateText({ status: 'busy', subagents: 0, turnTokens: 0 }), 'Working');
   assert.equal(stateText({ status: 'busy', subagents: 1, turnTokens: 3210 }), 'Working・1 subagent');
   assert.equal(stateText({ status: 'idle', subagents: 2, turnTokens: 0 }), 'Working・2 subagents');
   assert.equal(stateText({ status: 'idle', subagents: 0, turnTokens: 3210 }), 'Idle');
@@ -150,15 +152,28 @@ test('sums up what several sessions are doing', () => {
 test('ignores subagents that are finished or left over from an earlier process', () => {
   const dir = tempDir();
   const session = { transcript: transcriptOf(dir, 's'), pid: 1 };
-  assert.deepEqual(readActivity(session), { status: undefined, statusMs: undefined, subagents: 0, working: false });
+  assert.deepEqual(readActivity(session), { status: undefined, statusMs: undefined, subagents: 0, turnStart: undefined, working: false });
   setStatus(dir, 1, 'busy');
   setSubagent(dir, 's', 'running', false);
   setSubagent(dir, 's', 'done', true);
   const old = new Date(Date.now() - 120_000);
   fs.utimesSync(setSubagent(dir, 's', 'leftover', false), old, old);
-  const { statusMs, ...activity } = readActivity(session);
+  const { statusMs, turnStart, ...activity } = readActivity(session);
   assert.deepEqual(activity, { status: 'busy', subagents: 1, working: true });
   assert.ok(statusMs >= 58_000 && statusMs < 60_000);
+  assert.ok(Math.abs(Date.now() - statusMs - turnStart) < 1000);
+});
+
+test('keeps counting when a message is sent while Claude is working', () => {
+  const dir = tempDir();
+  const now = Date.now();
+  const start = (promptedAt) => readActivity({ transcript: transcriptOf(dir, 'one'), pid: 1, promptedAt }).turnStart;
+  assert.equal(start(0), undefined, 'nothing is known yet');
+  setStatus(dir, 1, 'busy'); // Since 58 s ago.
+  assert.ok(Math.abs(now - 58_000 - start(now)) < 1000, 'a later message does not restart the count');
+  assert.equal(start(now - 90_000), now - 90_000, 'nor does a pause within the turn');
+  setStatus(dir, 1, 'idle');
+  assert.equal(start(now), now, 'a message sent while idle does');
 });
 
 test('counts each message once, with subagents, and survives half-written lines', () => {
@@ -200,13 +215,18 @@ test('follows sessions from first prompt to exit', async () => {
     assert.equal(discord.seen.activities[0].name, 'Claude Code');
     assert.match(discord.seen.activities[0].assets.large_image, /^https:.*\.png$/);
 
+    assert.equal(state(), undefined, 'no third line while the status is unknown');
+    setStatus(dir, process.pid, 'busy');
+    await until(() => state() === 'Working・58s', 'the time until there are tokens');
+
     hook(dir, 'UserPromptSubmit', 'one', process.pid);
     fs.appendFileSync(transcriptOf(dir, 'one'), line('a', 1000));
     await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'effort and tokens');
-    assert.equal(state(), undefined, 'no third line while the status is unknown');
-
-    setStatus(dir, process.pid, 'busy');
     await until(() => state() === 'Working・1K tokens', 'the tokens for this turn');
+    hook(dir, 'UserPromptSubmit', 'one', process.pid);
+    const sent = discord.seen.activities.length;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(discord.seen.activities.length, sent, 'a message sent while working does not reset the count');
     setSubagent(dir, 'one', 'x', false);
     setSubagent(dir, 'one', 'y', false);
     await until(() => state() === 'Working・2 subagents', 'the subagent count');

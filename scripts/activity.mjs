@@ -6,12 +6,16 @@ import { readJson } from './state.mjs';
 
 const STALE_MS = 30 * 60_000;
 
-export function readActivity({ transcript, pid }) {
+export function readActivity({ transcript, pid, promptedAt }) {
   const claudeDir = path.resolve(transcript, '../../..'); // <claudeDir>/projects/<project>/<session>.jsonl
   const { status, statusUpdatedAt, startedAt = 0 } = readJson(path.join(claudeDir, 'sessions', `${pid}.json`)) ?? {};
   const statusMs = statusUpdatedAt && Math.max(0, Date.now() - statusUpdatedAt); // Time since it changed.
   const subagents = runningSubagents(transcript, startedAt);
-  return { status, statusMs, subagents, working: subagents > 0 || (status !== undefined && status !== 'idle') };
+  const busy = status !== undefined && status !== 'idle';
+  // A message sent while Claude is working carries on the same count, so take the earlier of the two.
+  const starts = [promptedAt, busy && statusUpdatedAt].filter(Boolean);
+  const turnStart = starts.length ? Math.min(...starts) : undefined;
+  return { status, statusMs, subagents, turnStart, working: subagents > 0 || busy };
 }
 
 // Sums up all sessions: how many are working, on how many subagents, and how long since one last was.

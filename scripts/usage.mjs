@@ -33,13 +33,15 @@ export function durationText(ms) {
   return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
 }
 
-export function stateText({ status, statusMs, threads = 1, subagents, turnTokens }) {
+export function stateText({ status, statusMs, threads = 1, subagents, turnTokens, turnMs }) {
   const agents = subagents ? `${subagents} subagent${subagents === 1 ? '' : 's'}` : '';
   if (threads > 1) return `Working・${threads} threads${agents && ` (${agents})`}`;
   if (agents) return `Working・${agents}`;
   if (!status) return '';
   if (status === 'idle') return statusMs === undefined ? 'Idle' : `Idle・${durationText(statusMs)}`;
-  return `Working・${tokenText(turnTokens)}`; // 0 until Claude Code records the turn's first finished step.
+  if (turnTokens) return `Working・${tokenText(turnTokens)}`;
+  // Claude Code records tokens only when a step finishes, so show the time until the first one does.
+  return turnMs === undefined ? 'Working' : `Working・${durationText(turnMs)}`;
 }
 
 // Follows one append-only transcript file, parsing only what was added since the last read.
@@ -106,8 +108,8 @@ export class SessionUsage {
     return this.files.get(name);
   }
 
-  // `tokens` is the count chosen in the options. `turnTokens` is what was written since `promptedAt`.
-  read(tokenCount, promptedAt = 0) {
+  // `tokens` is the count chosen in the options. `turnTokens` is what was written since `turnStart`.
+  read(tokenCount, turnStart = 0) {
     const main = this.file(this.transcript);
     main.read();
     const subagents = path.join(this.transcript.replace(/\.jsonl$/, ''), 'subagents');
@@ -123,7 +125,7 @@ export class SessionUsage {
     let turnTokens = 0;
     for (const { at, usage } of messages.values()) {
       tokens += count(usage);
-      if (at >= promptedAt) turnTokens += usage.output_tokens ?? 0;
+      if (at >= turnStart) turnTokens += usage.output_tokens ?? 0;
     }
     const { model, effort, usage } = main.last ?? {};
     if (tokenCount === 'context') tokens = usage ? withReads(usage) : 0;

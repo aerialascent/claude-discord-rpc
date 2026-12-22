@@ -88,9 +88,10 @@ async function tick() {
   if (usage?.transcript !== session.transcript) usage = new SessionUsage(session.transcript);
   // One start time throughout, or Discord's timer would restart with every reconnection.
   start ??= Math.min(...sessions.map((each) => each.startedAt));
-  const current = usage.read(session.tokenCount, session.promptedAt);
+  const current = usage.read(session.tokenCount, session.turnStart);
   const details = presenceText({ ...current, model: current.model ?? session.model });
-  const state = stateText({ ...session, ...combine(sessions), turnTokens: current.turnTokens });
+  const turnMs = session.turnStart && Math.max(0, Date.now() - session.turnStart);
+  const state = stateText({ ...session, ...combine(sessions), turnTokens: current.turnTokens, turnMs });
   if (`${details}\n${state}` !== shown && Date.now() - sentAt >= SEND_GAP_MS) {
     discord.setActivity({
       name: NAME,

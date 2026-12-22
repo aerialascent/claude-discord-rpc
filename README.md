@@ -10,7 +10,8 @@ The second line is the model, effort level and tokens used this session. The thi
 
 | Status | Meaning |
 | --- | --- |
-| `Working・3.2K tokens` | Output tokens written since your last prompt. Goes up as each step finishes. |
+| `Working・3.2K tokens` | Output tokens written since Claude started working. Goes up as each step finishes. |
+| `Working・44s` | How long Claude has been working, until its first step finishes and there are tokens to count. |
 | `Working・2 subagents` | How many subagents are running. |
 | `Working・2 threads (3 subagents)` | How many sessions are working at once, with their subagents if there are any. |
 | `Idle・10m 58s` | How long since any session was working. |
@@ -47,7 +48,7 @@ To use another icon, change `ICON` in `scripts/daemon.mjs` to an https link to y
 
 ## Privacy
 
-Discord gets the model, effort level, token counts, idle time and number of threads and subagents. Prompts, file
+Discord gets the model, effort level, token counts, working and idle time, and number of threads and subagents. Prompts, file
 names and project names are never sent. Models the plugin does not recognise show as "Claude".
 
 The plugin talks only to the Discord app on your computer. It reads Claude Code's own session files to
