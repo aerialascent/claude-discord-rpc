@@ -1,5 +1,3 @@
-<img src="assets/icon.png" width="96" alt="">
-
 # Discord Rich Presence for Claude Code
 
 A Claude Code plugin that shows what Claude is doing on your Discord profile:
