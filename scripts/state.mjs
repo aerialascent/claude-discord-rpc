@@ -20,10 +20,21 @@ export function writeJson(file, value) {
   fs.renameSync(tmp, file);
 }
 
-// The running process rewrites its lock on every tick, so an old lock means it is gone.
+export function isRunning(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// The running process rewrites its lock on every tick, so an old lock means it is gone, even if
+// another program has its process ID by now.
 export function lockIsFresh(dataDir) {
   try {
-    return Date.now() - fs.statSync(lockPath(dataDir)).mtimeMs < LOCK_FRESH_MS;
+    const fresh = Date.now() - fs.statSync(lockPath(dataDir)).mtimeMs < LOCK_FRESH_MS;
+    return fresh && isRunning(readJson(lockPath(dataDir))?.pid);
   } catch {
     return false;
   }

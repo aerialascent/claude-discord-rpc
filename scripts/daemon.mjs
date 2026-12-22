@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { combine, readActivity } from './activity.mjs';
 import { Discord } from './discord.mjs';
-import { dropLock, lockIsFresh, ownsLock, readSessions, takeLock } from './state.mjs';
+import { dropLock, isRunning, lockIsFresh, ownsLock, readSessions, takeLock } from './state.mjs';
 import { SessionUsage, presenceText, stateText } from './usage.mjs';
 
 const TICK_MS = Number(process.env.DISCORD_PRESENCE_TICK_MS) || 2000;
@@ -26,15 +26,6 @@ let sentAt = 0;
 let lastError;
 let start;
 
-function isRunning(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
-
 function lastActive(session) {
   let written = 0;
   try {
@@ -43,16 +34,26 @@ function lastActive(session) {
   return Math.max(written, session.startedAt, session.promptedAt);
 }
 
+const isOpen = (session) => !session.idleSince && isRunning(session.pid);
+
+// A thread whose Claude process T3 Code has closed for now.
+const closedActivity = (session) => ({
+  status: 'idle',
+  statusMs: Math.max(0, Date.now() - (session.idleSince ?? lastActive(session))),
+  subagents: 0,
+  working: false,
+});
+
 // Sessions in use, starting with the one to show: working ones first, then whichever you prompted
 // last. Going by prompts keeps the presence from flipping between sessions that work side by side.
 function liveSessions() {
   const live = readSessions(dataDir).filter((session) => {
-    if (isRunning(session.pid)) return Date.now() - lastActive(session) < UNUSED_MS;
+    if (isOpen(session) || (session.host && isRunning(session.host))) return Date.now() - lastActive(session) < UNUSED_MS;
     fs.rmSync(session.file, { force: true });
     return false;
   });
   return live
-    .map((session) => ({ ...session, ...readActivity(session) }))
+    .map((session) => ({ ...session, ...(isOpen(session) ? readActivity(session) : closedActivity(session)) }))
     .sort((a, b) => b.working - a.working || b.promptedAt - a.promptedAt || b.startedAt - a.startedAt);
 }
 

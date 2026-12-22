@@ -37,6 +37,18 @@ Linux should work too, but has not been tested. Windows is not supported.
 
 4. Start a new Claude Code session.
 
+## T3 Code
+
+Claude threads in [T3 Code](https://github.com/pingdotgg/t3code) use the plugins you installed in Claude
+Code, so the steps above are all you need. T3 Code closes Claude a couple of minutes after each reply. The
+status stays on `Idle` until you quit T3 Code, or for a day without activity.
+
+- Only Claude threads count. Codex and other agents do not load Claude Code plugins.
+- The Discord app has to be open on the computer that runs the agent. It will not show for WSL, SSH or
+  other remote environments.
+- For a Claude account with its own `CLAUDE_CONFIG_DIR` path, install the plugin there too: put
+  `CLAUDE_CONFIG_DIR=THAT_PATH` in front of both commands.
+
 ## Options
 
 | Option | Values |
@@ -57,6 +69,7 @@ get these numbers, and makes no network requests itself.
 ## If nothing shows
 
 - Turn on activity sharing in Discord, under **Settings > Activity Privacy**.
+- Make sure `node --version` works in a terminal. Claude Code itself does not need Node.js, but this plugin does.
 - Read `daemon.log` in the plugin's folder under `~/.claude/plugins/data/`. "Invalid Client ID" means
   the application ID is wrong.
 - If the status comes and goes, check your internet connection. Discord drops every app's status when it
