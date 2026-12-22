@@ -1,0 +1,12 @@
+{
+  "name": "aerialascent",
+  "description": "Claude Code plugins by aerialascent",
+  "owner": { "name": "aerialascent" },
+  "plugins": [
+    {
+      "name": "discord-presence",
+      "source": "./",
+      "description": "Shows \"Playing Claude Code\" on your Discord profile with the current model, effort level, token count and whether Claude is working."
+    }
+  ]
+}

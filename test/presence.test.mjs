@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+import { readActivity } from '../scripts/activity.mjs';
+import { SessionUsage, modelName, presenceText, stateText, tokenText } from '../scripts/usage.mjs';
+
+const HOOK = path.join(import.meta.dirname, '../scripts/hook.sh');
+const CLIENT_ID = '123456789012345678';
+// Laid out like ~/.claude, with room for the transcripts and session files.
+function tempDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dp-'));
+  fs.mkdirSync(path.join(dir, 'projects', 'p'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'sessions'));
+  return dir;
+}
+const transcriptOf = (dir, session) => path.join(dir, 'projects', 'p', `${session}.jsonl`);
+const setStatus = (dir, pid, status) =>
+  fs.writeFileSync(
+    path.join(dir, 'sessions', `${pid}.json`),
+    JSON.stringify({ status, statusUpdatedAt: Date.now() - 58_000, startedAt: Date.now() - 60_000 }),
+  );
+function setSubagent(dir, session, id, finished) {
+  const subagents = path.join(dir, 'projects', 'p', session, 'subagents');
+  fs.mkdirSync(subagents, { recursive: true });
+  fs.appendFileSync(path.join(subagents, `agent-${id}.jsonl`), '');
+  fs.writeFileSync(path.join(subagents, `agent-${id}.meta.json`), JSON.stringify({ agentType: 'Explore', ...(finished && { finished }) }));
+  return path.join(subagents, `agent-${id}.jsonl`);
+}
+
+const line = (id, output, extra = {}) =>
+  JSON.stringify({
+    type: 'assistant',
+    effort: 'xhigh',
+    timestamp: new Date().toISOString(),
+    isSidechain: false,
+    message: {
+      id,
+      model: 'claude-opus-5-6',
+      usage: { input_tokens: 10, cache_creation_input_tokens: 990, cache_read_input_tokens: 5000, output_tokens: output },
+    },
+    ...extra,
+  }) + '\n';
+
+async function until(check, what) {
+  for (let i = 0; i < 200; i++) {
+    const value = check();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+// Speaks the server side of Discord's local RPC protocol and records what it is sent.
+function fakeDiscord(dir) {
+  const seen = { handshakes: [], activities: [], closed: 0 };
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    let buffer = Buffer.alloc(0);
+    socket.on('error', () => {});
+    socket.on('close', () => { seen.closed++; sockets.delete(socket); });
+    socket.on('data', (data) => {
+      buffer = Buffer.concat([buffer, data]);
+      while (buffer.length >= 8 && buffer.length >= 8 + buffer.readInt32LE(4)) {
+        const end = 8 + buffer.readInt32LE(4);
+        const op = buffer.readInt32LE(0);
+        const payload = JSON.parse(buffer.toString('utf8', 8, end));
+        buffer = buffer.subarray(end);
+        if (op === 0) {
+          seen.handshakes.push(payload);
+          const body = Buffer.from(JSON.stringify({ cmd: 'DISPATCH', evt: 'READY', data: {} }));
+          const head = Buffer.alloc(8);
+          head.writeInt32LE(1, 0);
+          head.writeInt32LE(body.length, 4);
+          socket.write(head); // Split on purpose: frames can arrive in pieces.
+          setTimeout(() => socket.write(body), 10);
+        } else seen.activities.push(payload.args.activity);
+      }
+    });
+  });
+  server.listen(path.join(dir, 'discord-ipc-0'));
+  return { seen, stop: () => { sockets.forEach((s) => s.destroy()); server.close(); } };
+}
+
+function hook(dir, event, session, pid, extra = {}, env = {}) {
+  const result = spawnSync('sh', [HOOK], {
+    input: JSON.stringify({ hook_event_name: event, session_id: session, transcript_path: transcriptOf(dir, session), ...extra }),
+    env: {
+      ...process.env, TMPDIR: dir, XDG_RUNTIME_DIR: '', CLAUDE_PLUGIN_DATA: path.join(dir, 'data'), CLAUDE_PID: String(pid),
+      CLAUDE_PLUGIN_OPTION_CLIENT_ID: CLIENT_ID, CLAUDE_PLUGIN_OPTION_TOKEN_COUNT: 'session', DISCORD_PRESENCE_TICK_MS: '50',
+      ...env,
+    },
+  });
+  assert.equal(result.status, 0, String(result.stderr));
+}
+
+test('formats model, effort and tokens', () => {
+  assert.equal(presenceText({ model: 'claude-opus-5-6', effort: 'xhigh', tokens: 79_642 }), 'Opus 5.6 Extra・79.6K tokens');
+  assert.equal(presenceText({ model: 'claude-haiku-5-5', tokens: 12 }), 'Haiku 5.5・12 tokens');
+  assert.equal(presenceText({ model: 'claude-opus-5-6', tokens: 0 }), 'Opus 5.6');
+  assert.equal(modelName('claude-opus-4-6[1m]'), 'Opus 4.6');
+  assert.equal(modelName('claude-opus-4-20250514'), 'Opus 4');
+  assert.equal(modelName('claude-haiku-4-5-20251001'), 'Haiku 4.5');
+  assert.equal(modelName('us.anthropic.claude-sonnet-4-5-20250929-v1:0'), 'Sonnet 4.5');
+  assert.equal(modelName('claude-3-5-sonnet-20241022'), 'Sonnet 3.5');
+  assert.equal(modelName('some-private-model'), 'Claude');
+  assert.equal(tokenText(999_949), '999.9K tokens');
+  assert.equal(tokenText(999_950), '1M tokens');
+});
+
+test('describes what Claude is doing', () => {
+  assert.equal(stateText({ status: 'busy', subagents: 0, turnTokens: 3210 }), 'Working・3.2K tokens');
+  assert.equal(stateText({ status: 'busy', subagents: 0, turnTokens: 0 }), 'Working・0 tokens');
+  assert.equal(stateText({ status: 'busy', subagents: 1, turnTokens: 3210 }), 'Working・1 subagent');
+  assert.equal(stateText({ status: 'idle', subagents: 2, turnTokens: 0 }), 'Working・2 subagents');
+  assert.equal(stateText({ status: 'idle', subagents: 0, turnTokens: 3210 }), 'Idle');
+  assert.equal(stateText({ status: 'idle', statusMs: 658_900, subagents: 0 }), 'Idle・10m 58s');
+  assert.equal(stateText({ status: 'idle', statusMs: 0, subagents: 0 }), 'Idle・0s');
+  assert.equal(stateText({ status: 'idle', statusMs: 60_000, subagents: 0 }), 'Idle・1m 0s');
+  assert.equal(stateText({ status: 'idle', statusMs: 4_882_000, subagents: 0 }), 'Idle・1h 21m');
+  assert.equal(stateText({ status: undefined, subagents: 0, turnTokens: 3210 }), '');
+});
+
+test('ignores subagents that are finished or left over from an earlier process', () => {
+  const dir = tempDir();
+  const session = { transcript: transcriptOf(dir, 's'), pid: 1 };
+  assert.deepEqual(readActivity(session), { status: undefined, statusMs: undefined, subagents: 0 });
+  setStatus(dir, 1, 'busy');
+  setSubagent(dir, 's', 'running', false);
+  setSubagent(dir, 's', 'done', true);
+  const old = new Date(Date.now() - 120_000);
+  fs.utimesSync(setSubagent(dir, 's', 'leftover', false), old, old);
+  const { status, statusMs, subagents } = readActivity(session);
+  assert.deepEqual({ status, subagents }, { status: 'busy', subagents: 1 });
+  assert.ok(statusMs >= 58_000 && statusMs < 60_000);
+});
+
+test('counts each message once, with subagents, and survives half-written lines', () => {
+  const dir = tempDir();
+  const transcript = path.join(dir, 's.jsonl');
+  const subagents = path.join(dir, 's', 'subagents');
+  fs.mkdirSync(subagents, { recursive: true });
+  fs.writeFileSync(transcript, line('a', 100) + line('a', 100) + line('b', 200).slice(0, 40));
+  fs.writeFileSync(path.join(subagents, 'agent-1.jsonl'), line('c', 500, { isSidechain: true, effort: 'low' }));
+  const usage = new SessionUsage(transcript);
+  assert.deepEqual(usage.read('session'), { model: 'claude-opus-5-6', effort: 'xhigh', tokens: 1100 + 1500, turnTokens: 600 });
+  fs.appendFileSync(transcript, line('b', 200).slice(40));
+  assert.equal(usage.read('session').tokens, 1100 + 1200 + 1500);
+  assert.equal(usage.read('total').tokens, 1100 + 1200 + 1500 + 15_000);
+  assert.equal(usage.read('context').tokens, 1200 + 5000);
+  fs.appendFileSync(transcript, line('d', 7, { timestamp: new Date(Date.now() + 5000).toISOString() }));
+  assert.equal(usage.read('session', Date.now() + 1000).turnTokens, 7);
+});
+
+test('explains a bad application ID in the log', () => {
+  const dir = tempDir();
+  hook(dir, 'UserPromptSubmit', 'one', process.pid, {}, { CLAUDE_PLUGIN_OPTION_CLIENT_ID: 'my app' });
+  assert.match(fs.readFileSync(path.join(dir, 'data', 'daemon.log'), 'utf8'), /client_id option must be/);
+  assert.ok(!fs.existsSync(path.join(dir, 'data', 'sessions')));
+});
+
+test('follows sessions from first prompt to exit', async () => {
+  const dir = tempDir();
+  let discord = fakeDiscord(dir);
+  const claude = spawn('sleep', ['60']); // Stands in for the second session's process.
+  const lock = path.join(dir, 'data', 'daemon.lock');
+  const last = () => discord.seen.activities.at(-1)?.details;
+  const state = () => discord.seen.activities.at(-1)?.state;
+  try {
+    fs.writeFileSync(transcriptOf(dir, 'one'), '');
+    hook(dir, 'SessionStart', 'one', process.pid, { model: 'claude-opus-5-6' });
+    await until(() => last() === 'Opus 5.6', 'the model on its own');
+    assert.equal(discord.seen.handshakes[0].client_id, CLIENT_ID);
+    assert.equal(discord.seen.activities[0].name, 'Claude Code');
+    assert.match(discord.seen.activities[0].assets.large_image, /^https:.*\.png$/);
+
+    hook(dir, 'UserPromptSubmit', 'one', process.pid);
+    fs.appendFileSync(transcriptOf(dir, 'one'), line('a', 1000));
+    await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'effort and tokens');
+    assert.equal(state(), undefined, 'no third line while the status is unknown');
+
+    setStatus(dir, process.pid, 'busy');
+    await until(() => state() === 'Working・1K tokens', 'the tokens for this turn');
+    setSubagent(dir, 'one', 'x', false);
+    setSubagent(dir, 'one', 'y', false);
+    await until(() => state() === 'Working・2 subagents', 'the subagent count');
+    setSubagent(dir, 'one', 'x', true);
+    setSubagent(dir, 'one', 'y', true);
+    setStatus(dir, process.pid, 'idle');
+    await until(() => state() === 'Idle・58s', 'the idle time');
+    await until(() => state() === 'Idle・59s', 'the idle time to go up');
+
+    const count = discord.seen.activities.length;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(discord.seen.activities.length, count, 'an unchanged activity is not sent again');
+    assert.equal(discord.seen.handshakes.length, 1, 'only one process connects');
+
+    fs.writeFileSync(transcriptOf(dir, 'two'), line('z', 0, { effort: 'low' }));
+    hook(dir, 'UserPromptSubmit', 'two', claude.pid);
+    await until(() => last() === 'Opus 5.6 Low・1K tokens', 'the session prompted last');
+    claude.kill();
+    await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'the first session once the second dies');
+
+    discord.stop();
+    discord = fakeDiscord(dir);
+    await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'the activity after Discord restarts');
+
+    hook(dir, 'SessionEnd', 'one', process.pid);
+    await until(() => discord.seen.closed === 1, 'the connection to close');
+    await until(() => !fs.existsSync(lock), 'the process to exit');
+  } finally {
+    claude.kill();
+    discord.stop();
+    fs.rmSync(path.join(dir, 'data'), { recursive: true, force: true });
+  }
+});

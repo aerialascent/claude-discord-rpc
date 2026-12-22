@@ -1,0 +1,25 @@
+{
+  "name": "discord-presence",
+  "displayName": "Discord Rich Presence",
+  "version": "1.0.0",
+  "description": "Shows \"Playing Claude Code\" on your Discord profile with the current model, effort level, token count and whether Claude is working.",
+  "author": { "name": "aerialascent", "url": "https://github.com/aerialascent" },
+  "homepage": "https://github.com/aerialascent/claude-discord-rpc",
+  "repository": "https://github.com/aerialascent/claude-discord-rpc",
+  "license": "MIT",
+  "keywords": ["discord", "rich-presence", "rpc"],
+  "userConfig": {
+    "client_id": {
+      "type": "string",
+      "title": "Discord application ID",
+      "description": "From discord.com/developers/applications. The application can have any name, because the plugin sets the one Discord shows.",
+      "required": true
+    },
+    "token_count": {
+      "type": "string",
+      "title": "Token count to show",
+      "description": "session: input, output and cache writes for the session, subagents included. total: the same plus cache reads. context: what is in the context window now.",
+      "default": "session"
+    }
+  }
+}
