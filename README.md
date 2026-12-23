@@ -22,8 +22,8 @@ session is open. It disappears when they all end, or after a day without activit
 
 ## Install
 
-You need the Discord desktop app and [Node.js](https://nodejs.org) 18.17 or later. Tested on macOS.
-Linux should work too, but has not been tested. Windows is not supported.
+You need the Discord desktop app and [Node.js](https://nodejs.org) 18.17 or later. It works on macOS
+and Windows. Linux should work too, but has not been tested.
 
 1. Create an application at <https://discord.com/developers/applications>. Any name works, because the
    plugin sets the one Discord shows.
@@ -69,15 +69,17 @@ get these numbers, and makes no network requests itself.
 ## If nothing shows
 
 - Turn on activity sharing in Discord, under **Settings > Activity Privacy**.
-- Make sure `node --version` works in a terminal. Claude Code itself does not need Node.js, but this plugin does.
-- Read `daemon.log` in the plugin's folder under `~/.claude/plugins/data/`. "Invalid Client ID" means
-  the application ID is wrong.
+- Make sure `node --version` works in a new terminal window. Claude Code itself does not need Node.js,
+  but this plugin does.
+- Read `daemon.log` in the plugin's folder under `~/.claude/plugins/data/` (on Windows,
+  `%USERPROFILE%\.claude\plugins\data\`). "Invalid Client ID" means the application ID is wrong.
 - If the status comes and goes, check your internet connection. Discord drops every app's status when it
   goes offline, and the plugin puts it back a few seconds after Discord returns.
 
 ## Development
 
-Run the tests with `node --test` (Node 20.11 or later).
+Run the tests with `node --test` (Node 20.11 or later). On Windows, quit Discord first. The hooks
+run in Windows PowerShell there; set `HOOK_SHELL` to `pwsh` or `sh` to test PowerShell 7 or Git Bash.
 
 ## Uninstall
 

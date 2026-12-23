@@ -8,7 +8,9 @@ const OP = { HANDSHAKE: 0, FRAME: 1, CLOSE: 2, PING: 3, PONG: 4 };
 const READY_TIMEOUT_MS = 3000;
 
 function socketPaths() {
-  const dirs = new Set([process.env.XDG_RUNTIME_DIR, os.tmpdir(), '/tmp'].filter(Boolean));
+  const dirs = process.platform === 'win32'
+    ? ['\\\\?\\pipe\\']
+    : new Set([process.env.XDG_RUNTIME_DIR, os.tmpdir(), '/tmp'].filter(Boolean));
   return [...dirs].flatMap((dir) => Array.from({ length: 10 }, (_, i) => path.join(dir, `discord-ipc-${i}`)));
 }
 

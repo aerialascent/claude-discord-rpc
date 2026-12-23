@@ -5,9 +5,27 @@ import path from 'node:path';
 const LOCK_FRESH_MS = 20_000;
 const lockPath = (dataDir) => path.join(dataDir, 'daemon.lock');
 
+// Windows refuses to read, replace or delete a file at the moment another process is doing so.
+function retry(action) {
+  for (let left = process.platform === 'win32' ? 20 : 0; ; left--) {
+    try {
+      return action();
+    } catch (error) {
+      if (!left || !['EACCES', 'EBUSY', 'EPERM'].includes(error.code)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+}
+
+export function remove(file) {
+  try {
+    retry(() => fs.rmSync(file, { force: true }));
+  } catch {}
+}
+
 export function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return JSON.parse(retry(() => fs.readFileSync(file, 'utf8')));
   } catch {
     return undefined;
   }
@@ -17,7 +35,7 @@ export function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(value));
-  fs.renameSync(tmp, file);
+  retry(() => fs.renameSync(tmp, file));
 }
 
 export function isRunning(pid) {
@@ -42,7 +60,7 @@ export function lockIsFresh(dataDir) {
 
 export const takeLock = (dataDir) => writeJson(lockPath(dataDir), { pid: process.pid });
 export const ownsLock = (dataDir) => readJson(lockPath(dataDir))?.pid === process.pid;
-export const dropLock = (dataDir) => fs.rmSync(lockPath(dataDir), { force: true });
+export const dropLock = (dataDir) => remove(lockPath(dataDir));
 
 export function readSessions(dataDir) {
   const dir = path.join(dataDir, 'sessions');

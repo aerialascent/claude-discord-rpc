@@ -4,10 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { combine, readActivity } from './activity.mjs';
 import { Discord } from './discord.mjs';
-import { dropLock, isRunning, lockIsFresh, ownsLock, readSessions, takeLock } from './state.mjs';
+import { dropLock, isRunning, lockIsFresh, ownsLock, readSessions, remove, takeLock } from './state.mjs';
 import { SessionUsage, presenceText, stateText } from './usage.mjs';
 
-const TICK_MS = Number(process.env.DISCORD_PRESENCE_TICK_MS) || 2000;
+const TICK_MS = Number(process.argv[3]) || 2000;
 // Discord allows 5 updates per 20 s, so send on every second tick at most.
 const SEND_GAP_MS = 1.5 * TICK_MS;
 const UNUSED_MS = 24 * 60 * 60_000; // Also drops a crashed session whose process ID was reused.
@@ -49,7 +49,7 @@ const closedActivity = (session) => ({
 function liveSessions() {
   const live = readSessions(dataDir).filter((session) => {
     if (isOpen(session) || (session.host && isRunning(session.host))) return Date.now() - lastActive(session) < UNUSED_MS;
-    fs.rmSync(session.file, { force: true });
+    remove(session.file);
     return false;
   });
   return live
@@ -109,7 +109,7 @@ async function tick() {
 }
 
 if (!lockIsFresh(dataDir)) {
-  fs.rmSync(path.join(dataDir, 'daemon.log'), { force: true });
+  remove(path.join(dataDir, 'daemon.log'));
   takeLock(dataDir);
   while (await tick()) await new Promise((resolve) => setTimeout(resolve, TICK_MS));
   if (ownsLock(dataDir)) dropLock(dataDir);

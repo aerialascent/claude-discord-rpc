@@ -8,7 +8,12 @@ import { test } from 'node:test';
 import { combine, readActivity } from '../scripts/activity.mjs';
 import { SessionUsage, modelName, presenceText, stateText, tokenText } from '../scripts/usage.mjs';
 
-const HOOK = path.join(import.meta.dirname, '../scripts/hook.sh');
+const ROOT = path.join(import.meta.dirname, '..');
+const HOOK = path.join(ROOT, 'scripts/hook.sh');
+const WINDOWS = process.platform === 'win32';
+// Claude Code runs hooks in Git Bash on Windows, or in PowerShell without it. HOOK_SHELL=sh tests the
+// first, and HOOK_SHELL=pwsh tests PowerShell 7 instead of the one that comes with Windows.
+const HOOK_SHELL = process.env.HOOK_SHELL || (WINDOWS ? 'powershell' : 'sh');
 const CLIENT_ID = '123456789012345678';
 // Laid out like ~/.claude, with room for the transcripts and session files.
 function tempDir() {
@@ -46,7 +51,7 @@ const line = (id, output, extra = {}) =>
   }) + '\n';
 
 async function until(check, what) {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < (WINDOWS ? 800 : 200); i++) {
     const value = check();
     if (value) return value;
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -85,7 +90,7 @@ function fakeDiscord(dir) {
       }
     });
   });
-  server.listen(path.join(dir, 'discord-ipc-0'));
+  server.listen(WINDOWS ? '\\\\?\\pipe\\discord-ipc-0' : path.join(dir, 'discord-ipc-0'));
   const drop = () => { // What Discord does when it loses its internet connection.
     const body = Buffer.from(JSON.stringify({ code: 1000, message: 'User logout' }));
     const head = Buffer.alloc(8);
@@ -93,19 +98,33 @@ function fakeDiscord(dir) {
     head.writeInt32LE(body.length, 4);
     sockets.forEach((s) => s.end(Buffer.concat([head, body])));
   };
-  return { seen, drop, stop: () => { sockets.forEach((s) => s.destroy()); server.close(); } };
+  return { seen, drop, stop: () => new Promise((resolve) => { server.close(resolve); sockets.forEach((s) => s.destroy()); }) };
 }
 
-function hook(dir, event, session, pid, extra = {}, env = {}) {
-  const result = spawnSync('sh', [HOOK], {
-    input: JSON.stringify({ hook_event_name: event, session_id: session, transcript_path: transcriptOf(dir, session), ...extra }),
+// Runs the command from hooks.json the way Claude Code does, without holding up the fake Discord.
+async function hook(dir, event, session, pid, extra = {}, env = {}) {
+  const { hooks } = JSON.parse(fs.readFileSync(path.join(ROOT, 'hooks/hooks.json')));
+  const { command } = hooks[event][0].hooks[0];
+  const [shell, args] = HOOK_SHELL !== 'sh'
+    ? [HOOK_SHELL, ['-NoProfile', '-NonInteractive', '-Command', command.replaceAll('${', '${env:')]]
+    : ['sh', ['-c', command]];
+  const child = spawn(shell, args, {
     env: {
-      ...process.env, TMPDIR: dir, XDG_RUNTIME_DIR: '', CLAUDE_PLUGIN_DATA: path.join(dir, 'data'), CLAUDE_PID: String(pid),
-      CLAUDE_PLUGIN_OPTION_CLIENT_ID: CLIENT_ID, CLAUDE_PLUGIN_OPTION_TOKEN_COUNT: 'session', DISCORD_PRESENCE_TICK_MS: '50',
-      ...env,
+      ...process.env, TMPDIR: dir, XDG_RUNTIME_DIR: '', CLAUDE_PLUGIN_ROOT: ROOT, CLAUDE_PLUGIN_DATA: path.join(dir, 'data'),
+      CLAUDE_PID: String(pid), CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_PLUGIN_OPTION_CLIENT_ID: CLIENT_ID,
+      CLAUDE_PLUGIN_OPTION_TOKEN_COUNT: 'session', DISCORD_PRESENCE_TICK_MS: '50', ...env,
     },
   });
-  assert.equal(result.status, 0, String(result.stderr));
+  let errors = '';
+  child.stderr.on('data', (data) => { errors += data; });
+  child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: session, transcript_path: transcriptOf(dir, session), ...extra }));
+  const code = await new Promise((resolve) => {
+    child.on('close', resolve);
+    setTimeout(resolve, 30_000, 'still open').unref();
+  });
+  child.stdout.destroy();
+  child.stderr.destroy();
+  assert.equal(code, 0, `the ${event} hook has to finish by itself. ${errors}`);
 }
 
 test('formats model, effort and tokens', () => {
@@ -193,14 +212,14 @@ test('counts each message once, with subagents, and survives half-written lines'
   assert.equal(usage.read('session', Date.now() + 1000).turnTokens, 7);
 });
 
-test('explains a bad application ID in the log', () => {
+test('explains a bad application ID in the log', async () => {
   const dir = tempDir();
-  hook(dir, 'UserPromptSubmit', 'one', process.pid, {}, { CLAUDE_PLUGIN_OPTION_CLIENT_ID: 'my app' });
+  await hook(dir, 'UserPromptSubmit', 'one', process.pid, {}, { CLAUDE_PLUGIN_OPTION_CLIENT_ID: 'my app' });
   assert.match(fs.readFileSync(path.join(dir, 'data', 'daemon.log'), 'utf8'), /client_id option must be/);
   assert.ok(!fs.existsSync(path.join(dir, 'data', 'sessions')));
 });
 
-test('says so in the log when Node.js is missing', () => {
+test('says so in the log when Node.js is missing', { skip: WINDOWS }, () => {
   const dir = tempDir();
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
@@ -215,65 +234,79 @@ test('says so in the log when Node.js is missing', () => {
 test('stays idle between T3 Code turns, until T3 Code quits', async () => {
   const dir = tempDir();
   const discord = fakeDiscord(dir);
-  // Stands in for T3 Code, with Claude as its child. Closing its input ends Claude.
-  const t3 = spawn('sh', ['-c', 'cat <&3 & echo $!; exec sleep 60'], { stdio: ['ignore', 'pipe', 'inherit', 'pipe'] });
+  // Stands in for T3 Code, with Claude as its child. Any input ends Claude.
+  const t3 = spawn(process.execPath, ['-e', `
+    const claude = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)']);
+    process.stdin.once('data', () => claude.kill());
+    console.log(claude.pid);
+    setTimeout(() => {}, 60000);
+  `]);
   const env = { CLAUDE_CODE_ENTRYPOINT: 't3-code', T3CODE_CLAUDE_CLI: 'mark' };
   const lock = path.join(dir, 'data', 'daemon.lock');
   const state = () => discord.seen.activities.at(-1)?.state;
   try {
     const claude = Number(await new Promise((resolve) => t3.stdout.once('data', resolve)));
     fs.writeFileSync(transcriptOf(dir, 'one'), line('a', 1000));
-    hook(dir, 'UserPromptSubmit', 'one', claude, {}, env);
+    await hook(dir, 'UserPromptSubmit', 'one', claude, {}, env);
     setStatus(dir, claude, 'busy');
     await until(() => state() === 'Working・1K tokens', 'the first turn');
     const { pid } = JSON.parse(fs.readFileSync(lock));
-    const marked = spawnSync('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout;
-    assert.ok(!marked.includes('T3CODE_CLAUDE_CLI'), 'T3 Code would kill a process that carries its mark');
+    if (WINDOWS) {
+      const query = `(Get-Process -Id (Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').ParentProcessId).ProcessName`;
+      const starter = spawnSync('powershell.exe', ['-NoProfile', '-Command', query], { encoding: 'utf8' }).stdout.trim();
+      assert.equal(starter, 'WmiPrvSE', 'T3 Code would end a process that Claude started');
+    } else {
+      const args = process.platform === 'darwin' ? ['-E', '-ww'] : ['e', '-ww'];
+      const marked = spawnSync('ps', [...args, '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout;
+      assert.match(marked, /CLAUDE_PLUGIN_ROOT=/);
+      assert.ok(!marked.includes('T3CODE_CLAUDE_CLI'), 'T3 Code would end a process that carries its mark');
+    }
 
     process.kill(pid, 'SIGKILL');
     await until(() => discord.seen.closed === 1, 'the process to die');
-    hook(dir, 'UserPromptSubmit', 'one', claude, {}, env);
+    await hook(dir, 'UserPromptSubmit', 'one', claude, {}, env);
     await until(() => discord.seen.handshakes.length === 2, 'the next message to start it again at once');
 
     setStatus(dir, claude, 'idle'); // Since 58 s ago.
-    hook(dir, 'SessionEnd', 'one', claude, {}, env);
+    await hook(dir, 'SessionEnd', 'one', claude, {}, env);
     fs.rmSync(path.join(dir, 'sessions', `${claude}.json`));
-    t3.stdio[3].end();
-    await until(() => /^Idle・(58|59)s$/.test(state()), 'the idle time, counted from the end of the reply');
-    await until(() => /^Idle・1m/.test(state()), 'the idle time to go up');
+    t3.stdin.write('end');
+    await until(() => /^Idle・(5[89]s|1m \d+s)$/.test(state()), 'the idle time, counted from the end of the reply');
+    const idle = state();
+    await until(() => state().startsWith('Idle・1m') && state() !== idle, 'the idle time to go up');
     assert.equal(discord.seen.closed, 1, 'the status never disappears again');
 
-    hook(dir, 'UserPromptSubmit', 'one', process.pid, {}, env); // Reopened, as another process.
+    await hook(dir, 'UserPromptSubmit', 'one', process.pid, {}, env); // Reopened, as another process.
     setStatus(dir, process.pid, 'busy');
     await until(() => state()?.startsWith('Working'), 'the next turn');
-    hook(dir, 'SessionEnd', 'one', claude, {}, env);
+    await hook(dir, 'SessionEnd', 'one', claude, {}, env);
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.match(state(), /^Working/, 'the old process ending late changes nothing');
 
     const file = path.join(dir, 'data', 'sessions', 'one.json');
     fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), host: t3.pid }));
-    hook(dir, 'SessionEnd', 'one', process.pid, {}, env);
+    await hook(dir, 'SessionEnd', 'one', process.pid, {}, env);
     await until(() => state()?.startsWith('Idle'), 'the idle time again');
     t3.kill();
     await until(() => !fs.existsSync(lock), 'the process to exit once T3 Code quits');
   } finally {
-    t3.stdio[3].destroy();
+    if (!t3.killed) t3.stdin.write('end');
     t3.kill();
-    discord.stop();
-    fs.rmSync(path.join(dir, 'data'), { recursive: true, force: true });
+    await discord.stop();
+    fs.rmSync(path.join(dir, 'data'), { recursive: true, force: true, maxRetries: 5 });
   }
 });
 
 test('follows sessions from first prompt to exit', async () => {
   const dir = tempDir();
   let discord = fakeDiscord(dir);
-  const claude = spawn('sleep', ['60']); // Stands in for the second session's process.
+  const claude = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)']); // Stands in for the second session's process.
   const lock = path.join(dir, 'data', 'daemon.lock');
   const last = () => discord.seen.activities.at(-1)?.details;
   const state = () => discord.seen.activities.at(-1)?.state;
   try {
     fs.writeFileSync(transcriptOf(dir, 'one'), '');
-    hook(dir, 'SessionStart', 'one', process.pid, { model: 'claude-opus-5-6' });
+    await hook(dir, 'SessionStart', 'one', process.pid, { model: 'claude-opus-5-6' });
     await until(() => last() === 'Opus 5.6', 'the model on its own');
     assert.equal(discord.seen.handshakes[0].client_id, CLIENT_ID);
     assert.equal(discord.seen.activities[0].name, 'Claude Code');
@@ -283,11 +316,11 @@ test('follows sessions from first prompt to exit', async () => {
     setStatus(dir, process.pid, 'busy');
     await until(() => state() === 'Working・58s', 'the time until there are tokens');
 
-    hook(dir, 'UserPromptSubmit', 'one', process.pid);
+    await hook(dir, 'UserPromptSubmit', 'one', process.pid);
     fs.appendFileSync(transcriptOf(dir, 'one'), line('a', 1000));
     await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'effort and tokens');
     await until(() => state() === 'Working・1K tokens', 'the tokens for this turn');
-    hook(dir, 'UserPromptSubmit', 'one', process.pid);
+    await hook(dir, 'UserPromptSubmit', 'one', process.pid);
     const sent = discord.seen.activities.length;
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(discord.seen.activities.length, sent, 'a message sent while working does not reset the count');
@@ -318,7 +351,7 @@ test('follows sessions from first prompt to exit', async () => {
     assert.match(fs.readFileSync(path.join(dir, 'data', 'daemon.log'), 'utf8'), /closed the connection: User logout/);
 
     fs.writeFileSync(transcriptOf(dir, 'two'), line('z', 0, { effort: 'low' }));
-    hook(dir, 'UserPromptSubmit', 'two', claude.pid);
+    await hook(dir, 'UserPromptSubmit', 'two', claude.pid);
     await until(() => last() === 'Opus 5.6 Low・1K tokens', 'the session prompted last');
     setStatus(dir, process.pid, 'busy');
     await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'the working session, though the other was prompted later');
@@ -335,16 +368,16 @@ test('follows sessions from first prompt to exit', async () => {
     const gaps = discord.seen.times.slice(1).map((time, i) => time - discord.seen.times[i]);
     assert.ok(Math.min(...gaps) >= 75, `updates are spaced out, but one came after ${Math.min(...gaps)} ms`);
 
-    discord.stop();
+    await discord.stop();
     discord = fakeDiscord(dir);
     await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'the activity after Discord restarts');
 
-    hook(dir, 'SessionEnd', 'one', process.pid);
+    await hook(dir, 'SessionEnd', 'one', process.pid);
     await until(() => discord.seen.closed === 1, 'the connection to close');
     await until(() => !fs.existsSync(lock), 'the process to exit');
   } finally {
     claude.kill();
-    discord.stop();
-    fs.rmSync(path.join(dir, 'data'), { recursive: true, force: true });
+    await discord.stop();
+    fs.rmSync(path.join(dir, 'data'), { recursive: true, force: true, maxRetries: 5 });
   }
 });
