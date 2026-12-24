@@ -6,7 +6,8 @@ A Claude Code plugin that shows what Claude is doing on your Discord profile:
     Opus 5.6 Extra・79.6K tokens
     Working・3.2K tokens
 
-The second line is the model, effort level and tokens used this session. The third line is one of:
+The second line is the model, effort level and tokens used by all sessions since the status came on. The third
+line is one of:
 
 | Status | Meaning |
 | --- | --- |
@@ -16,8 +17,10 @@ The second line is the model, effort level and tokens used this session. The thi
 | `Working・2 threads (3 subagents)` | How many sessions are working at once, with their subagents if there are any. |
 | `Idle・10m 58s` | How long since any session was working. |
 
-With several sessions open, the second line describes the one you prompted last, leaving out idle ones
-while another is working. The status updates every few seconds and stays, as `Idle`, for as long as a
+With several sessions open, the model and effort level are those of the one you prompted last, leaving out
+idle ones while another is working. The token count covers the same time as Discord's timer: sessions that
+have ended still count, and what a resumed session used before does not. It starts again from zero once the
+status has disappeared. The status updates every few seconds and stays, as `Idle`, for as long as a
 session is open. It disappears when they all end, or after a day without activity.
 
 ## Install
@@ -54,7 +57,7 @@ status stays on `Idle` until you quit T3 Code, or for a day without activity.
 | Option | Values |
 | --- | --- |
 | `client_id` | Your Discord application ID. Required. |
-| `token_count` | The number on the second line. `session` (default) counts input, output and cache writes, subagents included. `total` adds cache reads, so it grows quickly. `context` is what is in the context window now. |
+| `token_count` | The number on the second line. `session` (default) counts the input, output and cache writes of all sessions, subagents included. `total` adds cache reads, so it grows quickly. `context` is what is in the context window of one session now. |
 
 To use another icon, change `ICON` in `scripts/daemon.mjs` to an https link to your image.
 

@@ -1,7 +1,7 @@
 {
   "name": "discord-presence",
   "displayName": "Discord Rich Presence",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Shows \"Playing Claude Code\" on your Discord profile with the current model, effort level, token count and whether Claude is working.",
   "author": { "name": "aerialascent", "url": "https://github.com/aerialascent" },
   "homepage": "https://github.com/aerialascent/claude-discord-rpc",
@@ -18,7 +18,7 @@
     "token_count": {
       "type": "string",
       "title": "Token count to show",
-      "description": "session: input, output and cache writes for the session, subagents included. total: the same plus cache reads. context: what is in the context window now.",
+      "description": "session: input, output and cache writes of all sessions since the status came on, subagents included. total: the same plus cache reads. context: what is in the context window now.",
       "default": "session"
     }
   }

@@ -108,8 +108,7 @@ export class SessionUsage {
     return this.files.get(name);
   }
 
-  // `tokens` is the count chosen in the options. `turnTokens` is what was written since `turnStart`.
-  read(tokenCount, turnStart = 0) {
+  read() {
     const main = this.file(this.transcript);
     main.read();
     const subagents = path.join(this.transcript.replace(/\.jsonl$/, ''), 'subagents');
@@ -118,17 +117,28 @@ export class SessionUsage {
         if (name.endsWith('.jsonl')) this.file(path.join(subagents, name)).read();
       }
     } catch {}
-
-    const count = tokenCount === 'total' ? withReads : written;
-    const messages = new Map([...this.files.values()].flatMap((file) => [...file.messages]));
-    let tokens = 0;
-    let turnTokens = 0;
-    for (const { at, usage } of messages.values()) {
-      tokens += count(usage);
-      if (at >= turnStart) turnTokens += usage.output_tokens ?? 0;
-    }
     const { model, effort, usage } = main.last ?? {};
-    if (tokenCount === 'context') tokens = usage ? withReads(usage) : 0;
-    return { model, effort, tokens, turnTokens };
+    Object.assign(this, { model, effort, context: usage ? withReads(usage) : 0 });
+    return this;
   }
+}
+
+const COUNT = { turn: (u) => u.output_tokens ?? 0, total: withReads };
+
+// Adds up what these sessions used since `since`. A forked session starts with a copy of the other's
+// messages, so each message ID counts once.
+export function countTokens(sessions, kind, since = 0) {
+  const count = COUNT[kind] ?? written;
+  const counted = new Set();
+  let tokens = 0;
+  for (const { files } of sessions) {
+    for (const { messages } of files.values()) {
+      for (const [id, { at, usage }] of messages) {
+        if (at < since || counted.has(id)) continue;
+        counted.add(id);
+        tokens += count(usage);
+      }
+    }
+  }
+  return tokens;
 }

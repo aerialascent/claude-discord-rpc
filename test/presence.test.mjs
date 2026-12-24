@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { combine, readActivity } from '../scripts/activity.mjs';
-import { SessionUsage, modelName, presenceText, stateText, tokenText } from '../scripts/usage.mjs';
+import { SessionUsage, countTokens, modelName, presenceText, stateText, tokenText } from '../scripts/usage.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..');
 const HOOK = path.join(ROOT, 'scripts/hook.sh');
@@ -203,13 +203,26 @@ test('counts each message once, with subagents, and survives half-written lines'
   fs.writeFileSync(transcript, line('a', 100) + line('a', 100) + line('b', 200).slice(0, 40));
   fs.writeFileSync(path.join(subagents, 'agent-1.jsonl'), line('c', 500, { isSidechain: true, effort: 'low' }));
   const usage = new SessionUsage(transcript);
-  assert.deepEqual(usage.read('session'), { model: 'claude-opus-5-6', effort: 'xhigh', tokens: 1100 + 1500, turnTokens: 600 });
+  const count = (...options) => countTokens([usage.read()], ...options);
+  assert.equal(count('session'), 1100 + 1500);
+  assert.equal(count('turn'), 600);
+  assert.deepEqual([usage.model, usage.effort], ['claude-opus-5-6', 'xhigh']);
   fs.appendFileSync(transcript, line('b', 200).slice(40));
-  assert.equal(usage.read('session').tokens, 1100 + 1200 + 1500);
-  assert.equal(usage.read('total').tokens, 1100 + 1200 + 1500 + 15_000);
-  assert.equal(usage.read('context').tokens, 1200 + 5000);
+  assert.equal(count('session'), 1100 + 1200 + 1500);
+  assert.equal(count('total'), 1100 + 1200 + 1500 + 15_000);
+  assert.equal(usage.context, 1200 + 5000);
   fs.appendFileSync(transcript, line('d', 7, { timestamp: new Date(Date.now() + 5000).toISOString() }));
-  assert.equal(usage.read('session', Date.now() + 1000).turnTokens, 7);
+  assert.equal(count('turn', Date.now() + 1000), 7);
+});
+
+test('adds up all sessions since the start, without what a fork or a resumed session brings along', () => {
+  const dir = tempDir();
+  const before = { timestamp: new Date(Date.now() - 60_000).toISOString() };
+  fs.writeFileSync(transcriptOf(dir, 'resumed'), line('old', 9000, before) + line('a', 100));
+  fs.writeFileSync(transcriptOf(dir, 'fork'), line('old', 9000, before) + line('a', 100) + line('b', 200));
+  fs.writeFileSync(transcriptOf(dir, 'other'), line('c', 300));
+  const sessions = ['resumed', 'fork', 'other'].map((name) => new SessionUsage(transcriptOf(dir, name)).read());
+  assert.equal(countTokens(sessions, 'session', Date.now() - 30_000), 1100 + 1200 + 1300);
 });
 
 test('explains a bad application ID in the log', async () => {
@@ -352,17 +365,17 @@ test('follows sessions from first prompt to exit', async () => {
 
     fs.writeFileSync(transcriptOf(dir, 'two'), line('z', 0, { effort: 'low' }));
     await hook(dir, 'UserPromptSubmit', 'two', claude.pid);
-    await until(() => last() === 'Opus 5.6 Low・1K tokens', 'the session prompted last');
+    await until(() => last() === 'Opus 5.6 Low・3K tokens', 'the session prompted last, with the tokens of both');
     setStatus(dir, process.pid, 'busy');
-    await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'the working session, though the other was prompted later');
+    await until(() => last() === 'Opus 5.6 Extra・3K tokens', 'the working session, though the other was prompted later');
     setStatus(dir, claude.pid, 'busy');
     await until(() => state() === 'Working・2 threads', 'the number of working sessions');
     setSubagent(dir, 'one', 'z', false);
     await until(() => state() === 'Working・2 threads (1 subagent)', 'their subagents');
-    assert.equal(last(), 'Opus 5.6 Low・1K tokens', 'the details of the one prompted last');
+    assert.equal(last(), 'Opus 5.6 Low・3K tokens', 'the details of the one prompted last');
     setSubagent(dir, 'one', 'z', true);
     claude.kill();
-    await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'the first session once the second dies');
+    await until(() => last() === 'Opus 5.6 Extra・3K tokens', 'the first session once the second dies, whose tokens still count');
     assert.equal(state(), 'Working・1K tokens');
 
     const gaps = discord.seen.times.slice(1).map((time, i) => time - discord.seen.times[i]);
@@ -370,9 +383,13 @@ test('follows sessions from first prompt to exit', async () => {
 
     await discord.stop();
     discord = fakeDiscord(dir);
-    await until(() => last() === 'Opus 5.6 Extra・2K tokens', 'the activity after Discord restarts');
+    await until(() => last() === 'Opus 5.6 Extra・3K tokens', 'the activity after Discord restarts');
 
-    await hook(dir, 'SessionEnd', 'one', process.pid);
+    fs.appendFileSync(transcriptOf(dir, 'one'), line('b', 0)); // Written just before the end.
+    await Promise.all([hook(dir, 'SessionEnd', 'one', process.pid), hook(dir, 'SessionStart', 'three', process.pid)]); // What /clear does.
+    fs.writeFileSync(transcriptOf(dir, 'three'), line('c', 0));
+    await until(() => last() === 'Opus 5.6 Extra・5K tokens', 'the count to go on after /clear');
+    await hook(dir, 'SessionEnd', 'three', process.pid);
     await until(() => discord.seen.closed === 1, 'the connection to close');
     await until(() => !fs.existsSync(lock), 'the process to exit');
   } finally {
